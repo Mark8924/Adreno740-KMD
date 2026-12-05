@@ -58,6 +58,7 @@ static ULONGLONG                g_ScanUsSum = 0;
 static ULONG                    g_ScanUsMax = 0;
 static ULONGLONG                g_ScanRowsSum = 0;
 static volatile LONG            g_FlipCount = 0;
+static volatile LONG            g_LastCommittedFlipSeq = 0;
 static A740_ALLOCATION * volatile g_FlipAlloc = NULL;
 static PHYSICAL_ADDRESS         g_FlipAddr = {0};
 static PHYSICAL_ADDRESS         g_CommittedFlipAddr = {0};
@@ -190,7 +191,7 @@ static BOOLEAN IsG116GateOpenQuiet(volatile UCHAR *Cc)
             (cfgGdscr & 0x00018000u) == 0x00010000u) ? TRUE : FALSE;
 }
 
-static VOID DispRevertToSplashFb(VOID)
+static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, BOOLEAN CheckFlipSeq, LONG ExpectedFlipSeq)
 {
     BOOLEAN reverted = FALSE;
     if (g_MdpVa != NULL && g_LastDirectPa != 0ULL && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
@@ -199,24 +200,34 @@ static VOID DispRevertToSplashFb(VOID)
         while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
             KeStallExecutionProcessor(1u);
         }
-        if (g_LastDirectPa != 0ULL) {
+        if (g_LastDirectPa != 0ULL &&
+            (!CheckFlipSeq || (ExpectedFlipSeq - g_LastCommittedFlipSeq) > 0)) {
             MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, fbPa);
             MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, g_PostInfo.Pitch);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, rightPa);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_YSTRIDE0, g_PostInfo.Pitch);
             MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, g_ActiveFlushMask);
             g_LastDirectPa = 0ULL;
-            g_ShadowDirty = TRUE;
+            if (CheckFlipSeq) {
+                g_LastCommittedFlipSeq = ExpectedFlipSeq;
+            } else {
+                g_ShadowDirty = TRUE;
+            }
             reverted = TRUE;
         }
         InterlockedExchange(&g_DirectFlipBusy, 0);
         /* Wait >1 VSync (8.33 ms @ 120 Hz) so DPU9 latches splash FB before caller frees/unmaps old BO */
-        if (reverted && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (WaitLatch && reverted && KeGetCurrentIrql() == PASSIVE_LEVEL) {
             LARGE_INTEGER latchDelay;
             latchDelay.QuadPart = -100000LL; /* 10 ms */
             KeDelayExecutionThread(KernelMode, FALSE, &latchDelay);
         }
     }
+}
+
+static VOID DispRevertToSplashFb(VOID)
+{
+    DispRevertToSplashFbEx(TRUE, FALSE, 0);
 }
 
 static VOID DispRestoreMdssSmmu(VOID)
@@ -872,6 +883,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_ScanUsMax = 0;
     g_ScanRowsSum = 0;
     g_FlipCount = 0;
+    g_LastCommittedFlipSeq = 0;
     g_LastVsyncQpc = 0;
     g_TargetDbv = -1;
     g_AppliedDbv = -1;
@@ -1302,7 +1314,8 @@ static BOOLEAN DispComputeDirectScanoutPa(ULONGLONG MdlBasePa, ULONGLONG BoSize,
     return TRUE;
 }
 
-static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG CopyW, ULONG CopyH)
+static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG CopyW, ULONG CopyH,
+                                            LONG ExpectedFlipSeq)
 {
     PMDL mdl;
     PPFN_NUMBER pfns;
@@ -1372,6 +1385,10 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         KeStallExecutionProcessor(1u);
     }
+    if ((ExpectedFlipSeq - g_LastCommittedFlipSeq) <= 0) {
+        InterlockedExchange(&g_DirectFlipBusy, 0);
+        return TRUE; /* Already superseded by a newer committed flip; do not flip backwards */
+    }
     if (basePa != g_LastDirectPa) {
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)basePa);
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, SrcPitch);
@@ -1382,6 +1399,7 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     g_DirectFlipCount++;
     flipNum = g_DirectFlipCount;
     g_LastDirectPa = basePa;
+    g_LastCommittedFlipSeq = ExpectedFlipSeq;
     InterlockedExchange(&g_DirectFlipBusy, 0);
 
     if (flipNum == 1u && g_AppsSmmuVa != NULL && g_MdssSmmuCbOff != 0u) {
@@ -1404,7 +1422,7 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
 
 /* Lock-free ANY-IRQL (including DIRQL!) immediate zero-copy DPU9 flip fast-path: eliminates the
  * 3-hop DIRQL->DPC->Thread->Mutex latency so 120 Hz DWM flips latch directly into MDP VIG0/VIG1! */
-static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS PrimaryAddr)
+static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS PrimaryAddr, LONG FlipSeq)
 {
     ULONG srcPitch, pitchW, sizeH, copyW, copyH;
     PPFN_NUMBER pfns;
@@ -1453,6 +1471,10 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         return FALSE;
     }
+    if ((FlipSeq - g_LastCommittedFlipSeq) <= 0) {
+        InterlockedExchange(&g_DirectFlipBusy, 0);
+        return TRUE;
+    }
     rightPa = g_RightUsesSrcXy ? basePa : (basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(copyW, 4u));
     if (basePa != g_LastDirectPa) {
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)basePa);
@@ -1464,6 +1486,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     g_DirectFlipCount++;
     flipNum = g_DirectFlipCount;
     g_LastDirectPa = basePa;
+    g_LastCommittedFlipSeq = FlipSeq;
     g_CommittedFlipAddr = PrimaryAddr;
     g_ScanCount++;
     g_ShadowDirty = TRUE;
@@ -1489,11 +1512,18 @@ VOID DispScanoutWork(VOID)
     }
 
     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-    al = g_FlipAlloc;
+    LONG startFlip = InterlockedCompareExchange(&g_FlipCount, 0, 0);
+    al = (A740_ALLOCATION *)InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL);
     addr = g_FlipAddr;
     if (al != NULL && g_FbVa != NULL) {
         if (al->Bo != NULL && al->Bo->LastFence != 0u) {
             (void)HwWaitFenceEx(al->Bo->LastFence, 200u, FALSE);
+        }
+        /* Only skip if a NEWER flip has ALREADY been committed to DPU9 (never drop just because
+         * a newer flip is queued/still rendering, which would cause starvation under load). */
+        if ((startFlip - InterlockedCompareExchange(&g_LastCommittedFlipSeq, 0, 0)) <= 0) {
+            KeReleaseMutex(&g_ScanLock, FALSE);
+            return;
         }
         srcPitch = al->Desc.pitch ? al->Desc.pitch : g_PostInfo.Pitch;
         if (srcPitch >= 4u) {
@@ -1505,7 +1535,7 @@ VOID DispScanoutWork(VOID)
             if (al->Desc.height != 0 && al->Desc.height < copyH) copyH = al->Desc.height;
             if (pitchW < copyW) copyW = pitchW;
             if (sizeH < copyH) copyH = sizeH;
-            if (copyW > 0u && copyH > 0u && DispTryZeroCopyDirectScanout(al, srcPitch, copyW, copyH)) {
+            if (copyW > 0u && copyH > 0u && DispTryZeroCopyDirectScanout(al, srcPitch, copyW, copyH, startFlip)) {
                 g_CommittedFlipAddr = addr;
                 g_ScanCount++;
                 g_ShadowDirty = TRUE;
@@ -1530,12 +1560,10 @@ VOID DispScanoutWork(VOID)
                 if (sizeH < copyH) copyH = sizeH;
 
                 if (copyW > 0u && copyH > 0u) {
-                    if (g_LastDirectPa != 0ULL) {
-                        DispRevertToSplashFb();
-                    }
                     LARGE_INTEGER freq = {0}, t0, t1;
                     ULONG us = 0, row, dirtyRows = 0;
-                    BOOLEAN forceAll = g_ShadowDirty;
+                    BOOLEAN needRevert = (BOOLEAN)(g_LastDirectPa != 0ULL);
+                    BOOLEAN forceAll = (BOOLEAN)(g_ShadowDirty || needRevert);
                     BOOLEAN isRgba = (al->Desc.format == 32u);
                     SIZE_T rowBytes = (SIZE_T)copyW * 4u;
 
@@ -1569,6 +1597,13 @@ VOID DispScanoutWork(VOID)
                         }
                     }
                     t1 = KeQueryPerformanceCounter(NULL);
+                    /* Flip DPU9 back to splash FB ONLY AFTER the full new frame is written to WC
+                     * memory (and only if g_FlipCount has not advanced from startFlip, preventing
+                     * ABA wrap-around on a 3-buffer swapchain from flashing an older frame). */
+                    if (g_LastDirectPa != 0ULL) {
+                        KeMemoryBarrier();
+                        DispRevertToSplashFbEx(FALSE, TRUE, startFlip);
+                    }
                     g_CommittedFlipAddr = addr;
                     g_ScanCount++;
                     g_ScanWinCount++;
@@ -1661,7 +1696,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
     if (A == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    InterlockedIncrement(&g_FlipCount);
+    LONG flipSeq = InterlockedIncrement(&g_FlipCount);
     g_FlipAddr = A->PrimaryAddress;
     if (A->hAllocation != NULL) {
         InterlockedExchangePointer((PVOID volatile *)&g_FlipAlloc, A->hAllocation);
@@ -1671,7 +1706,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
                  A->hAllocation, (ULONGLONG)A->PrimaryAddress.QuadPart,
                  A->Flags.Value, KeGetCurrentIrql());
     }
-    if (DispTryImmediateDirectFlip((A740_ALLOCATION *)A->hAllocation, A->PrimaryAddress)) {
+    if (DispTryImmediateDirectFlip((A740_ALLOCATION *)A->hAllocation, A->PrimaryAddress, flipSeq)) {
         return STATUS_SUCCESS;
     }
     if (!g_DispStarted) {
@@ -2712,14 +2747,14 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
 
     if (primaryAlloc != NULL) {
         LONG mpoFlips = InterlockedIncrement(&g_MpoFlipCount);
-        InterlockedIncrement(&g_FlipCount);
+        LONG flipSeq = InterlockedIncrement(&g_FlipCount);
         g_FlipAddr = primaryAddr;
         InterlockedExchangePointer((PVOID volatile *)&g_FlipAlloc, primaryAlloc);
         if (KeGetCurrentIrql() == PASSIVE_LEVEL && (mpoFlips <= 8 || (mpoFlips % 240) == 0)) {
             LogPrint("disp: MPO3 flip #%ld planes=%u/%u alloc=%p addr=0x%llx\n",
                      mpoFlips, enabledCount, A->PlaneCount, primaryAlloc, (ULONGLONG)primaryAddr.QuadPart);
         }
-        if (DispTryImmediateDirectFlip(primaryAlloc, primaryAddr)) {
+        if (DispTryImmediateDirectFlip(primaryAlloc, primaryAddr, flipSeq)) {
             return STATUS_SUCCESS;
         }
         if (!g_DispStarted) {

@@ -1173,6 +1173,9 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     if (alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
         alignedSize <= (26ULL * 1024ULL * 1024ULL)) {
         mdl = TgAllocContiguousMdl(alignedSize, &kva);
+        if (mdl == NULL && MsmShrinkPurge(alignedSize * 2u) > 0) {
+            mdl = TgAllocContiguousMdl(alignedSize, &kva);
+        }
         if (mdl != NULL) {
             contig = TRUE;
         }
@@ -3171,6 +3174,9 @@ A740_BO *MsmBoCreateContiguous(SIZE_T Size)
     if (as == NULL) return NULL;
 
     mdl = TgAllocContiguousMdl(sz, &kva);
+    if (mdl == NULL && MsmShrinkPurge(sz * 2u) > 0) {
+        mdl = TgAllocContiguousMdl(sz, &kva);
+    }
     if (mdl == NULL) {
         return MsmBoCreate(Size); /* graceful fallback when <4GB RAM is fragmented */
     }
