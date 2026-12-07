@@ -3282,6 +3282,7 @@ static volatile LONG g_LastTimeoutCpInt = 0;
 
 static VOID HwPreemptTriggerDirql(VOID);
 static BOOLEAN HwAnyOtherRingPendingDirql(VOID);
+static VOID HwFencedWriteDirql(ULONG RegDw, ULONG Val, ULONG Mask);
 
 /* DIRQL-only one-shot arming of BIT(20) CP_CACHE_FLUSH_TS */
 static VOID HwArmFenceIrqDirql(VOID)
@@ -3308,6 +3309,12 @@ static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
     UNREFERENCED_PARAMETER(Context);
     if (!g_HwReady || g_HwWedged || g_Kgsl == NULL) {
         return TRUE;
+    }
+    if (g_ActiveRings > 1u &&
+        InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_NONE &&
+        (KgslR32(0x0807u) & KGSL_RING_MASK) != (g_RingWptr[g_CurRing] & KGSL_RING_MASK)) {
+        HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
+        g_RingRestoreWptr[g_CurRing] = FALSE;
     }
     if (HwAnyOtherRingPendingDirql()) {
         HwPreemptTriggerDirql();
@@ -3578,7 +3585,8 @@ static VOID HwPreemptTriggerDirql(VOID)
 
     next = HwPickNextRingDirql();
     if (next == g_CurRing) {
-        if (g_RingRestoreWptr[g_CurRing]) {
+        if (g_RingRestoreWptr[g_CurRing] ||
+            (KgslR32(0x0807u) & KGSL_RING_MASK) != (g_RingWptr[g_CurRing] & KGSL_RING_MASK)) {
             HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
             g_RingRestoreWptr[g_CurRing] = FALSE;
         }
@@ -3597,7 +3605,8 @@ static VOID HwPreemptTriggerDirql(VOID)
         if (!A740PreemptCanSwitchCurRing(1, g_CurRingEntryRptr, g_CurRingEntryDone,
                                          curRptr, curWptr, curDone,
                                          g_CurRingEntryMinDw, KGSL_RING_MASK)) {
-            if (g_RingRestoreWptr[g_CurRing]) {
+            if (g_RingRestoreWptr[g_CurRing] ||
+                curWptr != (g_RingWptr[g_CurRing] & KGSL_RING_MASK)) {
                 HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
                 g_RingRestoreWptr[g_CurRing] = FALSE;
             }
@@ -3703,7 +3712,8 @@ static VOID HwPreemptIrqDirql(VOID)
         g_CurRingEntryMinDw = entryMinDw;
         g_CurRingNeedProgress = TRUE;
     }
-    if (g_RingRestoreWptr[g_CurRing]) {
+    if (g_RingRestoreWptr[g_CurRing] ||
+        (KgslR32(0x0807u) & KGSL_RING_MASK) != (g_RingWptr[g_CurRing] & KGSL_RING_MASK)) {
         HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
         g_RingRestoreWptr[g_CurRing] = FALSE;
     }
