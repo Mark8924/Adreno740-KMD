@@ -5941,6 +5941,19 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
         }
+        /* Second-screen-only active-stylus guard: NT36532E in-cell TDDI disables active-pen LHB
+         * uplink scanning in 144 Hz timing (B2=00, B3=00). While the internal backlight is off,
+         * drop Target 0 timing to 120 Hz (B2=91, B3=40) so Pen Tablet mode always works even if
+         * the internal panel was at 144 Hz or 60 Hz; returning to the internal display restores
+         * the user's chosen refresh rate cleanly in CommitVidPn (g_HwPanelHz != hz). */
+        if (!hasTgt0 && hasTgt1 && !A->Flags.PathPoweredOff &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL && g_HwPanelHz != 120u) {
+            if (DispHwSetRefreshHz(120u)) {
+                g_HwPanelHz = 120u;
+                InterlockedExchange(&g_TargetHz, 120);
+                LogPrint("disp: Second-screen-only -> lowered internal NT36532E TDDI to 120Hz for active pen\n");
+            }
+        }
     } else {
         InterlockedExchange(&g_DisplayBlank, 0);
         if (prevTgt0Src < 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0) {
