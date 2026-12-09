@@ -6789,10 +6789,11 @@ static VOID DispCursorHideTarget0Locked(VOID)
     ULONG e1 = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU9_CTL_LAYER_EXT_LM1);
     ULONG fetch = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FETCH_PIPE_ACT);
 
-    l0 &= ~(0x7u << 18); /* DMA0 */
-    l1 &= ~(0x7u << 21); /* DMA1 */
-    e0 &= ~(1u << 16);
-    e1 &= ~(1u << 18);
+    /* Target 0 uses SM8550 DPU9 Source Split (LM0+LM1): keep CTL_LAYER_LM0 and LM1 symmetric */
+    l0 &= ~((0x7u << 18) | (0x7u << 21)); /* DMA0 & DMA1 */
+    l1 &= ~((0x7u << 18) | (0x7u << 21));
+    e0 &= ~((1u << 16) | (1u << 18));
+    e1 &= ~((1u << 16) | (1u << 18));
     fetch &= ~(DPU9_FETCH_DMA0_BIT | DPU9_FETCH_DMA1_BIT);
 
     MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_CTL_LAYER_LM0, l0);
@@ -6808,7 +6809,7 @@ static VOID DispCursorHideTarget0Locked(VOID)
 static VOID DispCursorApplyTarget0Locked(UINT SrcId)
 {
     const A740_CURSOR_SRC_STATE *st = &g_CursorSrc[SrcId];
-    A740_CURSOR_SLICE leftS, rightS;
+    A740_CURSOR_SLICE curS;
     ULONG panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
     ULONG panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
     ULONG bufPa, mix, l0, l1, e0, e1, fetch, flushBits;
@@ -6819,10 +6820,12 @@ static VOID DispCursorApplyTarget0Locked(UINT SrcId)
         return;
     }
 
-    a740_cursor_compute_slices((int32_t)st->PosX, (int32_t)st->PosY,
-                               st->Width, st->Height, panelW, panelH, 1,
-                               &leftS, &rightS);
-    if (!leftS.visible && !rightS.visible) {
+    /* Target 0 (3048x2032 Dual-DSI) runs in SM8550 DPU9 Source Split (LM1.OP_MODE BIT31=1,
+     * xyMode=1): a single DMA0 SSPP (<= 128px) with global OUT_XY staged identically on BOTH
+     * LM0 and LM1 handles left, right, and cross-seam positions without LM mismatch or gray half. */
+    a740_cursor_clip_slice((int32_t)st->PosX, (int32_t)st->PosY,
+                           st->Width, st->Height, 0U, panelW, panelH, &curS);
+    if (!curS.visible) {
         DispCursorHideTarget0Locked();
         return;
     }
@@ -6844,27 +6847,19 @@ static VOID DispCursorApplyTarget0Locked(UINT SrcId)
     }
     mix = g_CursorTgt0Mix;
 
-    l0 &= ~(0x7u << 18);
-    l1 &= ~(0x7u << 21);
-    e0 &= ~(1u << 16);
-    e1 &= ~(1u << 18);
+    l0 &= ~((0x7u << 18) | (0x7u << 21));
+    l1 &= ~((0x7u << 18) | (0x7u << 21));
+    e0 &= ~((1u << 16) | (1u << 18));
+    e1 &= ~((1u << 16) | (1u << 18));
     fetch &= ~(DPU9_FETCH_DMA0_BIT | DPU9_FETCH_DMA1_BIT);
-    flushBits = DPU9_FLUSH_LM0_BIT | DPU9_FLUSH_LM1_BIT | DPU9_FLUSH_CTL_BIT;
 
-    if (leftS.visible) {
-        DispCursorSetupDmaSspp(DPU9_SSPP_DMA0_OFFSET, &leftS, bufPa);
-        DispCursorSetupLmBlend(DPU9_LM0_OFFSET, mix, FALSE);
-        l0 |= (mix << 18);
-        fetch |= DPU9_FETCH_DMA0_BIT;
-        flushBits |= DPU9_FLUSH_DMA0_BIT;
-    }
-    if (rightS.visible) {
-        DispCursorSetupDmaSspp(DPU9_SSPP_DMA1_OFFSET, &rightS, bufPa);
-        DispCursorSetupLmBlend(DPU9_LM1_OFFSET, mix, TRUE);
-        l1 |= (mix << 21);
-        fetch |= DPU9_FETCH_DMA1_BIT;
-        flushBits |= DPU9_FLUSH_DMA1_BIT;
-    }
+    DispCursorSetupDmaSspp(DPU9_SSPP_DMA0_OFFSET, &curS, bufPa);
+    DispCursorSetupLmBlend(DPU9_LM0_OFFSET, mix, FALSE);
+    DispCursorSetupLmBlend(DPU9_LM1_OFFSET, mix, TRUE);
+    l0 |= (mix << 18);
+    l1 |= (mix << 18);
+    fetch |= DPU9_FETCH_DMA0_BIT;
+    flushBits = DPU9_FLUSH_DMA0_BIT | DPU9_FLUSH_LM0_BIT | DPU9_FLUSH_LM1_BIT | DPU9_FLUSH_CTL_BIT;
 
     MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_CTL_LAYER_LM0, l0);
     MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_CTL_LAYER_EXT_LM0, e0);
