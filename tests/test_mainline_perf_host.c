@@ -667,6 +667,21 @@ static void test_mainline_hangcheck_progress_policy(void) {
     printf("[PASS] test_mainline_hangcheck_progress_policy\n");
 }
 
+#include "msm_validate.h"
+
+static void test_mem_stats_escape_validation(void) {
+    struct topazgpu_escape esc;
+    memset(&esc, 0, sizeof(esc));
+    assert(sizeof(struct topazgpu_mem_stats) == 32u);
+    esc.magic = TOPAZGPU_ESC_MAGIC;
+    esc.nr = TOPAZGPU_NR_GET_MEM_STATS;
+    esc.size = (unsigned)sizeof(struct topazgpu_mem_stats);
+    assert(MsmValidateEscape(&esc) == 0);
+    esc.size = (unsigned)sizeof(struct topazgpu_mem_stats) - 1u;
+    assert(MsmValidateEscape(&esc) == -22);
+    printf("[PASS] test_mem_stats_escape_validation\n");
+}
+
 int main(void) {
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
@@ -677,6 +692,7 @@ int main(void) {
     test_dpu9_sspp_unpack_pattern();
     test_preempt_entry_progress_guard();
     test_mainline_hangcheck_progress_policy();
-    printf("ALL 9 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK HOST SUITES PASSED!\n");
+    test_mem_stats_escape_validation();
+    printf("ALL 10 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
     return 0;
 }

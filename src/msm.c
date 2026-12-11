@@ -3329,6 +3329,20 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         E->ret = 0;
         return STATUS_SUCCESS;
     }
+    case TOPAZGPU_NR_GET_MEM_STATS: {
+        struct topazgpu_mem_stats *ms = (struct topazgpu_mem_stats *)d;
+        ULONG boCount = 0u;
+        ULONGLONG boBytes = 0ULL;
+        ULONGLONG dnBytes = 0ULL;
+        MsmGetMemoryStats(&boCount, &boBytes, &dnBytes);
+        ms->bo_bytes = boBytes;
+        ms->dontneed_bytes = dnBytes;
+        ms->max_bo_bytes = MsmMaxBoBytes();
+        ms->bo_count = boCount;
+        ms->reserved = 0u;
+        E->ret = 0;
+        return STATUS_SUCCESS;
+    }
     case TOPAZGPU_NR_GET_CAP: {
         struct drm_get_cap *cap = (struct drm_get_cap *)d;
         if (cap->capability == DRM_CAP_SYNCOBJ || cap->capability == DRM_CAP_SYNCOBJ_TIMELINE) {

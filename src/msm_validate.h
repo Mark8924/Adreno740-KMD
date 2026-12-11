@@ -70,6 +70,7 @@ static __inline int MsmValidateEscape(const struct topazgpu_escape *e)
         need = (unsigned)sizeof(unsigned int);
         break;
     OP(TOPAZGPU_NR_WAIT_SCANOUT_IDLE, topazgpu_wait_scanout_idle);
+    OP(TOPAZGPU_NR_GET_MEM_STATS, topazgpu_mem_stats);
     OP(TOPAZGPU_NR_GEM_CLOSE, drm_gem_close);
     OP(TOPAZGPU_NR_GEM_FLINK, drm_gem_flink);
     OP(TOPAZGPU_NR_GEM_OPEN, drm_gem_open);
