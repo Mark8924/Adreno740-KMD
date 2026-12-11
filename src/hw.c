@@ -4408,6 +4408,7 @@ VOID HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs)
     KIRQL irql;
     LARGE_INTEGER now;
     if (!g_BusyAcctInit || OvershootUs == 0u) return;
+    if (OvershootUs > 60000u) OvershootUs = 60000u;
     now = KeQueryPerformanceCounter(NULL);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
     ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;

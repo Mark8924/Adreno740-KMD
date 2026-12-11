@@ -470,6 +470,7 @@ static VOID EngThread(PVOID Ctx)
                                 if (g_PerfTimer != NULL) {
                                     EXT_SET_PARAMETERS tp;
                                     ExInitializeSetTimerParameters(&tp);
+                                    tp.NoWakeTolerance = 0;
                                     KeResetEvent(&g_PerfTimerEvent);
                                     ExSetTimer(g_PerfTimer, -((LONGLONG)remUs * 10LL), 0LL, &tp);
                                     PVOID waitObjs[3] = { &g_Stop, &g_PerfWake, &g_PerfTimerEvent };
@@ -488,7 +489,9 @@ static VOID EngThread(PVOID Ctx)
                                 if (actualUs + 50ULL < remUs) {
                                     HwRefundPidBusyUs(it->OwnerPid, (ULONG)(remUs - actualUs));
                                 } else if (actualUs > remUs + 50ULL) {
-                                    HwDebitPidBusyUs(it->OwnerPid, (ULONG)(actualUs - remUs));
+                                    ULONGLONG ov = actualUs - remUs;
+                                    if (ov > 60000ULL) ov = 60000ULL;
+                                    HwDebitPidBusyUs(it->OwnerPid, (ULONG)ov);
                                 }
                             } else {
                                 HwRefundPidBusyUs(it->OwnerPid, (ULONG)remUs);
@@ -541,7 +544,12 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
     KeInitializeEvent(&g_PerfWake, NotificationEvent, FALSE);
     KeInitializeEvent(&g_PerfTimerEvent, NotificationEvent, FALSE);
     if (g_PerfTimer == NULL) {
-        g_PerfTimer = ExAllocateTimer(EngPerfTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION | EX_TIMER_NO_WAKE);
+        /* EX_TIMER_HIGH_RESOLUTION and EX_TIMER_NO_WAKE are mutually exclusive per WDK
+         * ExAllocateTimer documentation (combining both fails with NULL or bugchecks). */
+        g_PerfTimer = ExAllocateTimer(EngPerfTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
+        if (g_PerfTimer == NULL) {
+            LogPrint("eng: ExAllocateTimer(EX_TIMER_HIGH_RESOLUTION) failed\n");
+        }
     }
     g_Done = Done;
     g_DoneCtx = Ctx;
