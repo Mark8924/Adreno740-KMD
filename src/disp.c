@@ -5397,12 +5397,18 @@ static VOID DispEnterLowPower(VOID)
     EngNotifyFState(2u);
 }
 
+BOOLEAN DispIsLowPower(VOID)
+{
+    return (InterlockedCompareExchange(&g_DispLowPower, 0, 0) != 0) ? TRUE : FALSE;
+}
+
 static VOID DispExitLowPower(VOID)
 {
     LONG mask;
     if (InterlockedExchange(&g_DispLowPower, 0) == 0) {
         return;
     }
+    MsmNotifyShrinkWake();
     EngNotifyFState(0u);
     /* No global ExSetTimerResolution(5000, TRUE) needed: EX_TIMER_HIGH_RESOLUTION handles VSync pacing directly. */
     LogPrint("disp: S0ix resume: GPU->F0\n");

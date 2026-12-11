@@ -70,6 +70,7 @@ static ULONGLONG        g_DontNeedBytes = 0;
 static ULONGLONG        g_AsidBoBytes[A740_ASID_TABLE_SIZE];
 static PVOID            g_LastSubmitOwner = NULL;
 static KEVENT           g_ShrinkStopEvent;
+static KEVENT           g_ShrinkWakeEvent;
 static BOOLEAN          g_ShrinkStopInit = FALSE;
 static PETHREAD         g_ShrinkThread = NULL;
 static PCALLBACK_OBJECT g_DmaBufCbObj = NULL;
@@ -233,6 +234,7 @@ VOID MsmInit(VOID)
     RtlZeroMemory(g_AsidBoBytes, sizeof(g_AsidBoBytes));
     g_LastSubmitOwner = NULL;
     KeInitializeEvent(&g_ShrinkStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&g_ShrinkWakeEvent, SynchronizationEvent, FALSE);
     g_ShrinkStopInit = TRUE;
     g_ShrinkThread = NULL;
     KeInitializeSpinLock(&g_DwmComposeLock);
@@ -1180,14 +1182,21 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
 
 /* Windows kernel LowMemoryCondition shrinker thread (equivalent to Linux register_shrinker/kswapd) */
 static KSTART_ROUTINE MsmShrinkerThread;
+VOID MsmNotifyShrinkWake(VOID)
+{
+    if (g_ShrinkStopInit) {
+        KeSetEvent(&g_ShrinkWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 static VOID MsmShrinkerThread(PVOID Ctx)
 {
     UNICODE_STRING evName;
     OBJECT_ATTRIBUTES oa;
     HANDLE hLowMem = NULL;
     PKEVENT lowMemEvent = NULL;
-    PVOID waits[2];
-    ULONG waitCount = 1u;
+    PVOID waits[3];
+    ULONG waitCount = 2u;
     LARGE_INTEGER timeout;
 
     UNREFERENCED_PARAMETER(Ctx);
@@ -1202,18 +1211,22 @@ static VOID MsmShrinkerThread(PVOID Ctx)
     }
 
     waits[0] = &g_ShrinkStopEvent;
+    waits[1] = &g_ShrinkWakeEvent;
     if (lowMemEvent != NULL) {
-        waits[1] = lowMemEvent;
-        waitCount = 2u;
+        waits[2] = lowMemEvent;
+        waitCount = 3u;
     }
 
     for (;;) {
-        timeout.QuadPart = -20000000LL; /* 2000 ms */
-        NTSTATUS st = KeWaitForMultipleObjects(waitCount, waits, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+        /* 0 Hz idle in display-off/S0ix standby (still wakes on LowMemoryCondition or stop). */
+        BOOLEAN lowPwr = DispIsLowPower();
+        timeout.QuadPart = -20000000LL; /* 2000 ms proactive trim while display is ON */
+        NTSTATUS st = KeWaitForMultipleObjects(waitCount, waits, WaitAny, Executive, KernelMode, FALSE,
+                                               lowPwr ? NULL : &timeout, NULL);
         if (st == STATUS_WAIT_0 || KeReadStateEvent(&g_ShrinkStopEvent) != 0) {
             break;
         }
-        if (st == STATUS_WAIT_1) {
+        if (lowMemEvent != NULL && st == STATUS_WAIT_2) {
             /* Windows signaled LowMemoryCondition: purge unmapped idle DONTNEED BOs! */
             SIZE_T freed = MsmShrinkPurge((SIZE_T)-1);
             /* Cool-down so we don't spin while level-triggered LowMemoryCondition remains set */

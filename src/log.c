@@ -117,8 +117,10 @@ static VOID LogWriterThread(PVOID Ctx)
             break;
         }
 
-        timeout.QuadPart = -10000000LL; /* 1000 ms */
-        (void)KeWaitForMultipleObjects(2u, waits, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+        /* True 0 Hz idle wait when no buffered log writes need periodic flush */
+        timeout.QuadPart = -20000000LL; /* 2000 ms flush deadline only while dirty */
+        (void)KeWaitForMultipleObjects(2u, waits, WaitAny, Executive, KernelMode, FALSE,
+                                       dirty ? &timeout : NULL, NULL);
     }
 
     /* Final drain on driver unload */
