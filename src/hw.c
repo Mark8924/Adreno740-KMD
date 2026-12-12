@@ -5742,7 +5742,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
                  g_Gmu ? GmuDwR32(0x23B10u) : 0u);
         g_HwWedged = TRUE;
         KeReleaseMutex(&g_HwLock, FALSE);
-        return STATUS_TIMEOUT;
+        return STATUS_IO_TIMEOUT;
     }
     for (ULONG ms = 0; ms < 2000u; ms++) {
         ULONG rptr = (ring == g_CurRing)
@@ -5755,7 +5755,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         (void)HwKeepaliveVote(FALSE);
         g_HwWedged = TRUE;
         KeReleaseMutex(&g_HwLock, FALSE);
-        return STATUS_TIMEOUT;
+        return STATUS_IO_TIMEOUT;
     }
 
     seq = g_NextFence++;

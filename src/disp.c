@@ -8111,18 +8111,54 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
     panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
 
-    /* 1. Snapshot + wait on in-flight GPU fences for ALL enabled planes before scanning out.
-     *    If a newer MPO3 flip arrives while waiting, re-snapshot AND restart from l=0 so
-     *    we NEVER commit a newly snapshotted plane whose GPU render is still in flight! */
-    BOOLEAN waitComplete = FALSE;
+    /* 1. Protected ready-frame MPO snapshot acquisition:
+     *    Wait on in-flight GPU fences for ALL enabled planes before scanning out.
+     *    Once a snapshot completes all GPU fences, preserve it as readySnap so an
+     *    endless stream of newer unfinished flips can NEVER discard a completed frame
+     *    and starve DPU9. If a newer snapshot arrives, upgrade only if its planes are
+     *    already GPU-complete (zero-latency mailbox coalescing); otherwise commit
+     *    readySnap and re-kick DispScanoutWork for the newer flip. */
+    A740_MPO_LAYER_STATE readySnap[DPU9_MPO_MAX_PLANES];
+    LONG readySeq = 0;
+    BOOLEAN hasReady = FALSE;
     for (ULONG retry = 0u; retry < 8u; retry++) {
-        BOOLEAN restarted = FALSE;
         if (!DispMpoSnapshotLayers(snap, &snapSeq)) {
+            if (hasReady) break;
             return FALSE;
         }
-        if (snapSeq != 0 && InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0) == snapSeq) {
-            return TRUE; /* DIRQL immediate commit already latched this exact snapshot */
+        LONG lastComm = InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0);
+        if (snapSeq != 0 && lastComm != 0 && (LONG)(lastComm - snapSeq) >= 0) {
+            return TRUE; /* DIRQL immediate commit already latched this snapshot or a newer one */
         }
+        if (hasReady) {
+            if (snapSeq == readySeq) {
+                break;
+            }
+            BOOLEAN newerReadyNow = TRUE;
+            for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+                if (!snap[l].Enabled || snap[l].Alloc == NULL || snap[l].Alloc->Bo == NULL) continue;
+                if (!BoIsWc(snap[l].Alloc->Bo)) {
+                    newerReadyNow = FALSE;
+                    break;
+                }
+                ULONG wf = MsmBoMaxInFlightFence(snap[l].Alloc->Bo);
+                if (wf != 0u && !HwIsFenceDonePublic(wf)) {
+                    newerReadyNow = FALSE;
+                    break;
+                }
+            }
+            if (newerReadyNow) {
+                RtlCopyMemory(readySnap, snap, sizeof(readySnap));
+                readySeq = snapSeq;
+                if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) == snapSeq) {
+                    break;
+                }
+                continue;
+            }
+            /* Newer snapshot is still rendering on GPU; commit protected readySnap now! */
+            break;
+        }
+        BOOLEAN allReady = TRUE;
         for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
             if (!snap[l].Enabled || snap[l].Alloc == NULL || snap[l].Alloc->Bo == NULL) continue;
             if (!BoIsWc(snap[l].Alloc->Bo)) {
@@ -8132,26 +8168,27 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
             if (waitFence != 0u) {
                 BOOLEAN superseded = FALSE;
                 if (!DispWaitFlipFence(snap[l].Alloc, NULL, waitFence, FALSE, &superseded)) {
-                    return FALSE;
-                }
-                if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
-                    restarted = TRUE;
+                    allReady = FALSE;
                     break;
                 }
             }
         }
-        if (!restarted) {
-            if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) == snapSeq) {
-                waitComplete = TRUE;
-                break;
-            }
+        if (!allReady) {
+            return FALSE;
+        }
+        RtlCopyMemory(readySnap, snap, sizeof(readySnap));
+        readySeq = snapSeq;
+        hasReady = TRUE;
+        if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) == snapSeq) {
+            break;
         }
     }
-    if (!waitComplete) {
-        /* Newer flips kept arriving; re-kick scanout work to commit the latest stable snapshot */
+    if (!hasReady) {
         DispKickScanout();
         return TRUE;
     }
+    RtlCopyMemory(snap, readySnap, sizeof(snap));
+    snapSeq = readySeq;
 
     /* 2. Map MDSS Stage-1 IOVA for all enabled planes & validate geometry */
     if (!IsG116GateOpen(g_DispCcVa, FALSE)) {
@@ -8198,9 +8235,9 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
             while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
                 KeStallExecutionProcessor(1u);
             }
-            if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq ||
-                (snapSeq != 0 && InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0) == snapSeq)) {
-                /* A newer DIRQL flip arrived or already committed this exact snapshot; never overwrite! */
+            LONG lastCommNow = InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0);
+            if (snapSeq != 0 && lastCommNow != 0 && (LONG)(lastCommNow - snapSeq) >= 0) {
+                /* A DIRQL immediate flip already latched this exact snapshot or a newer one; never regress! */
                 InterlockedExchange(&g_DirectFlipBusy, 0);
                 return TRUE;
             }
@@ -8241,7 +8278,8 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
                     if (delay100ns > 90000LL) delay100ns = 90000LL;
                 }
                 KeClearEvent(&g_MpoFlushEvt);
-                if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq ||
+                LONG lastCommChk = InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0);
+                if ((snapSeq != 0 && lastCommChk != 0 && (LONG)(lastCommChk - snapSeq) >= 0) ||
                     !g_DispStarted || InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
                     continue;
                 }
@@ -8270,6 +8308,10 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     DispMpoCommitPlanLocked(&plan, snap, TRUE);
     InterlockedExchange(&g_MpoLastCommittedSeq, snapSeq);
     InterlockedExchange(&g_DirectFlipBusy, 0);
+    if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
+        /* A newer flip arrived while we committed readySnap; re-kick to process it next. */
+        DispKickScanout();
+    }
 
     if (firstHwCommit && g_AppsSmmuVa != NULL && g_MdssSmmuCbOff != 0u) {
         KeStallExecutionProcessor(500u);
