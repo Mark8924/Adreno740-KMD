@@ -78,6 +78,8 @@ static void test_dcvs_wake_boost_policy(void) {
     assert(A740DcvsComputeWaitMs(1, 0, 0u, 1, 0u, 1) == 0u);                          /* Pending wake-boost -> immediate re-tick */
     assert(A740DcvsComputeWaitMs(0, 0, 0u, 0, 3u, 0) == A740_DCVS_WAIT_INFINITE);     /* HW not ready -> 0 Hz sleep */
     assert(A740DcvsComputeWaitMs(1, 1, 0u, 0, 3u, 0) == A740_DCVS_WAIT_INFINITE);     /* HW wedged -> 0 Hz sleep */
+    assert(A740DcvsComputeWaitMs(0, 0, 0u, 0, 0u, 1) == A740_DCVS_WAIT_INFINITE);     /* Pending wake-boost while HW not ready -> never tight-spin */
+    assert(A740DcvsComputeWaitMs(1, 1, 0u, 0, 0u, 1) == A740_DCVS_WAIT_INFINITE);     /* Pending wake-boost while HW wedged -> never tight-spin */
 
     printf("[PASS] test_dcvs_wake_boost_policy\n");
 }
