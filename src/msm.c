@@ -2551,9 +2551,9 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         }
         st = SyncobjWaitArray(hIn, pIn, snapshot.nr_in_syncobjs, 0x7FFFFFFFFFFFFFF0LL,
                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
-        if (!NT_SUCCESS(st)) {
+        if (st != STATUS_SUCCESS) {
             LogPrint("msm: GEM_SUBMIT in_syncobj wait failed %08x (n=%u)\n", st, snapshot.nr_in_syncobjs);
-            return st;
+            return (st == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : st;
         }
         KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
         for (i = 0u; i < snapshot.nr_in_syncobjs; i++) {
@@ -2869,13 +2869,13 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         (snapshot.flags & MSM_SUBMIT_NO_IMPLICIT) != 0u) {
         static ULONG s_TuSubmitLogs = 0;
         ULONG idx = InterlockedIncrement((volatile LONG *)&s_TuSubmitLogs);
-        if (idx <= 8u || !NT_SUCCESS(st)) {
+        if (idx <= 8u || st != STATUS_SUCCESS) {
             LogPrint("msm: turnip SUBMIT #%u q=%u prio=%u asid=%u bos=%u cmds=%u(ib=%u) in=%u out=%u ib0=0x%llx dw0=%u fence=%u -> %08x\n",
                      idx, snapshot.queueid, submitPrio, (ULONG)HwAsId(submitAs),
                      snapshot.nr_bos, snapshot.nr_cmds, n_ib,
                      snapshot.nr_in_syncobjs, snapshot.nr_out_syncobjs,
                      n_ib > 0 ? ib[0] : 0ULL, n_ib > 0 ? dw[0] : 0u, fence, st);
-            if (idx <= 4u || !NT_SUCCESS(st)) {
+            if (idx <= 4u || st != STATUS_SUCCESS) {
                 LogFlush();
             }
         }
@@ -2884,7 +2884,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
     /* Stamp LastFence monotonically AND release SubmitPins + non-final Refs in a single
      * g_BoLock acquisition BEFORE signaling out_syncobjs (cuts per-submit g_BoLock roundtrips
      * from 3 -> 2 while deferring any Refs==1->0 BoFreeLocked() until after out_syncobjs). */
-    if (NT_SUCCESS(st) && n_ib > 0) {
+    if (st == STATUS_SUCCESS && n_ib > 0) {
         if (targetRing == 0u && OwnerIsCritical(Owner)) {
             LONG subSeq = InterlockedIncrement(&g_DwmSubmitSeq);
             if (subSeq == 0) {
@@ -2929,7 +2929,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
     }
 
 signal_out:
-    if (NT_SUCCESS(st) && snapshot.nr_out_syncobjs > 0u && g_SyncObjs != NULL) {
+    if (st == STATUS_SUCCESS && snapshot.nr_out_syncobjs > 0u && g_SyncObjs != NULL) {
         KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
         for (i = 0u; i < snapshot.nr_out_syncobjs; i++) {
             ULONG h = outSyncs[i].handle;
@@ -3039,9 +3039,9 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
         }
         st = SyncobjWaitArray(hIn, pIn, snapshot.nr_in_syncobjs, 0x7FFFFFFFFFFFFFF0LL,
                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
-        if (!NT_SUCCESS(st)) {
+        if (st != STATUS_SUCCESS) {
             if (ops != NULL) ExFreePoolWithTag(ops, A740_POOL_TAG);
-            return st;
+            return (st == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : st;
         }
         KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
         for (i = 0u; i < snapshot.nr_in_syncobjs; i++) {
@@ -3260,6 +3260,7 @@ static int NtStatusToErrno(NTSTATUS St)
     case STATUS_ACCESS_VIOLATION:      return -14;
     case STATUS_DEVICE_BUSY:           return -16;
     case STATUS_TIMEOUT:               return -62;
+    case STATUS_IO_TIMEOUT:            return -62;
     case STATUS_DEVICE_HARDWARE_ERROR: return -5;
     case STATUS_NOT_SUPPORTED:         return -38;
     default:                           return -22;
