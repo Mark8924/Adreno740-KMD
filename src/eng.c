@@ -706,9 +706,6 @@ NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, U
     ULONG node = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
     ULONG ring = A740SchedClampPrio(IsPaging ? 0u : Prio);
     BOOLEAN isRealWork = (BOOLEAN)(IsPaging || Bytes != 0u || ring == 0u);
-    ULONG hwFence = (!IsPaging && Bytes == 0u)
-        ? (OwnerPid ? HwLastSubmittedFenceForPid(OwnerPid) : HwRingLastSubmittedFence(ring))
-        : 0u;
     LARGE_INTEGER subQpc = KeQueryPerformanceCounter(NULL);
 
     if (g_Thread == NULL) {
@@ -730,7 +727,7 @@ NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, U
             it->SubmitQpc = subQpc;
             it->NodeOrdinal = node;
             it->Fence = Fence;
-            it->HwFence = hwFence;
+            it->HwFence = 0u;
             it->OwnerPid = OwnerPid;
             it->Bytes = 0u;
             it->Prio = ring;
@@ -761,7 +758,7 @@ NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, U
     it->SubmitQpc = subQpc;
     it->NodeOrdinal = node;
     it->Fence = Fence;
-    it->HwFence = hwFence;
+    it->HwFence = 0u;
     it->OwnerPid = OwnerPid;
     it->Bytes = Bytes;
     it->Prio = ring;

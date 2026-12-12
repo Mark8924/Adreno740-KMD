@@ -4839,10 +4839,11 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         ? ((ULONGLONG)A740_HANGCHECK_DEFAULT_PERIOD_MS * (ULONGLONG)freq.QuadPart) / 1000ULL
         : 0ULL;
 
-    /* Fast-path adaptive micro-spin (up to 120 us): ~80% of Steam/DWM submits retire in <100 us,
-     * avoiding thread context-switch & DPC wakeup latency completely. */
+    /* Fast-path adaptive micro-spin (up to 25 us): catches immediate sub-25 us GPU
+     * completions without context-switch latency while cutting active CPU spin overhead
+     * by ~4.8x on longer waits before handing off to the interrupt/event wait path. */
     if (freq.QuadPart > 0) {
-        ULONGLONG spinLimit = ((ULONGLONG)freq.QuadPart * 120ULL) / 1000000ULL;
+        ULONGLONG spinLimit = ((ULONGLONG)freq.QuadPart * 25ULL) / 1000000ULL;
         if (limitTicks > 0ULL && spinLimit > limitTicks) {
             spinLimit = limitTicks;
         }
@@ -5338,6 +5339,9 @@ static VOID HwDcvsThread(PVOID Ctx)
         KeReleaseMutex(&g_DcvsLock, FALSE);
 
         if (waitMs == 0u) {
+            if (KeReadStateEvent(&g_DcvsStopEvent) != 0) {
+                break;
+            }
             continue;
         }
         LARGE_INTEGER delay;
