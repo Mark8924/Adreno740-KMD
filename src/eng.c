@@ -3,6 +3,7 @@
  * Genuine hardware fence synchronization (zero artificial busy-sleep hacks).
  */
 #include "adreno740.h"
+#include "eng_blt_fast.h"
 
 typedef struct _ENG_ITEM {
     LIST_ENTRY    Link;
@@ -29,6 +30,29 @@ static KEVENT           g_PerfWake;
 static KEVENT           g_PerfTimerEvent;
 static PEX_TIMER        g_PerfTimer = NULL;
 static PKTHREAD         g_Thread = NULL;
+
+#define ENG_BLT_HELPERS 3u
+typedef struct _ENG_BLT_JOB {
+    PUCHAR       DstBase;
+    const UCHAR *SrcBase;
+    ULONG        DstPitch;
+    ULONG        SrcPitch;
+    ULONG        TotalBands;
+    LONGLONG     Left;
+    LONGLONG     Dx;
+    LONGLONG     Dy;
+    LONGLONG     Width;
+    LONGLONG     Top;
+    LONGLONG     Bottom;
+    BOOLEAN      SwapRb;
+    BOOLEAN      ForceOpaque;
+} ENG_BLT_JOB;
+static KEVENT           g_BltStop;
+static KEVENT           g_BltKick[ENG_BLT_HELPERS];
+static KEVENT           g_BltDone[ENG_BLT_HELPERS];
+static PKTHREAD         g_BltWorkers[ENG_BLT_HELPERS];
+static ULONG            g_BltWorkerCount = 0u;
+static ENG_BLT_JOB      g_BltJob;
 
 static EXT_CALLBACK EngPerfTimerCb;
 static VOID EngPerfTimerCb(PEX_TIMER Timer, PVOID Context)
@@ -154,69 +178,38 @@ static BOOLEAN IsBgra32Format(ULONG Fmt)
     return (BOOLEAN)(Fmt == 0u || Fmt == D3DDDIFMT_A8R8G8B8 || Fmt == D3DDDIFMT_X8R8G8B8);
 }
 
-static VOID BltRowSwizzle64(PULONG Dst, const ULONG *Src, LONGLONG Count, BOOLEAN SwapRb, BOOLEAN ForceOpaque)
+static VOID EngBltCopyBand(const ENG_BLT_JOB *Job, LONGLONG Y0, LONGLONG Y1)
 {
-    LONGLONG x = 0;
-    const ULONG or32 = ForceOpaque ? 0xFF000000u : 0u;
-    const ULONGLONG or64 = ForceOpaque ? 0xFF000000FF000000ULL : 0ULL;
-
-    /* Align destination to 8-byte boundary for optimal 64-bit stores on ARM64 */
-    if (Count > 0 && (((ULONG_PTR)Dst) & 7u) != 0u) {
-        ULONG px = Src[0];
-        Dst[0] = SwapRb
-            ? (((px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16)) | or32)
-            : (px | or32);
-        x = 1;
+    for (LONGLONG y = Y0; y < Y1; y++) {
+        PUCHAR dstRow = Job->DstBase + (SIZE_T)y * Job->DstPitch + (SIZE_T)Job->Left * 4u;
+        const UCHAR *srcRow = Job->SrcBase + (SIZE_T)(y + Job->Dy) * Job->SrcPitch + (SIZE_T)(Job->Left + Job->Dx) * 4u;
+        a740_blt_row_fast((uint32_t *)dstRow, (const uint32_t *)srcRow,
+                          Job->Width, Job->SwapRb ? 1 : 0, Job->ForceOpaque ? 1 : 0);
     }
+}
 
-    if (SwapRb) {
-        const ULONGLONG rMask = 0x000000FF000000FFULL;
-        const ULONGLONG bMask = 0x00FF000000FF0000ULL;
-        const ULONGLONG gaMask = 0xFF00FF00FF00FF00ULL;
+static KSTART_ROUTINE EngBltWorkerThread;
+static VOID EngBltWorkerThread(PVOID Ctx)
+{
+    ULONG idx = (ULONG)(ULONG_PTR)Ctx;
+    PVOID objs[2] = { &g_BltKick[idx], &g_BltStop };
+    NTSTATUS st;
 
-        /* 4x unrolled 64-bit SWAR: 8 pixels (32 bytes) per iteration */
-        for (; x + 8 <= Count; x += 8) {
-            const ULONGLONG *s64 = (const ULONGLONG *)(Src + x);
-            ULONGLONG *d64 = (ULONGLONG *)(Dst + x);
-#if defined(__clang__) || defined(__GNUC__)
-            __builtin_prefetch(s64 + 32, 0, 0);
-#endif
-            ULONGLONG v0 = s64[0];
-            ULONGLONG v1 = s64[1];
-            ULONGLONG v2 = s64[2];
-            ULONGLONG v3 = s64[3];
-            d64[0] = ((v0 & rMask) << 16) | ((v0 & bMask) >> 16) | (v0 & gaMask) | or64;
-            d64[1] = ((v1 & rMask) << 16) | ((v1 & bMask) >> 16) | (v1 & gaMask) | or64;
-            d64[2] = ((v2 & rMask) << 16) | ((v2 & bMask) >> 16) | (v2 & gaMask) | or64;
-            d64[3] = ((v3 & rMask) << 16) | ((v3 & bMask) >> 16) | (v3 & gaMask) | or64;
-        }
-        for (; x + 2 <= Count; x += 2) {
-            ULONGLONG v = *(const ULONGLONG *)(Src + x);
-            *(ULONGLONG *)(Dst + x) = ((v & rMask) << 16) | ((v & bMask) >> 16) | (v & gaMask) | or64;
-        }
-        for (; x < Count; x++) {
-            ULONG px = Src[x];
-            Dst[x] = ((px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16)) | or32;
-        }
-    } else {
-        for (; x + 8 <= Count; x += 8) {
-            const ULONGLONG *s64 = (const ULONGLONG *)(Src + x);
-            ULONGLONG *d64 = (ULONGLONG *)(Dst + x);
-#if defined(__clang__) || defined(__GNUC__)
-            __builtin_prefetch(s64 + 32, 0, 0);
-#endif
-            d64[0] = s64[0] | or64;
-            d64[1] = s64[1] | or64;
-            d64[2] = s64[2] | or64;
-            d64[3] = s64[3] | or64;
-        }
-        for (; x + 2 <= Count; x += 2) {
-            *(ULONGLONG *)(Dst + x) = *(const ULONGLONG *)(Src + x) | or64;
-        }
-        for (; x < Count; x++) {
-            Dst[x] = Src[x] | or32;
-        }
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) >= 8u) {
+        KeSetSystemAffinityThreadEx((KAFFINITY)0xF8u); /* SM8550 Gold (A715/A710) + Prime (X3) */
     }
+    for (;;) {
+        st = KeWaitForMultipleObjects(2u, objs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+        if (st == STATUS_WAIT_1) {
+            break;
+        }
+        int64_t y0 = 0, y1 = 0;
+        a740_blt_band_range(g_BltJob.Top, g_BltJob.Bottom, idx + 1u, g_BltJob.TotalBands, &y0, &y1);
+        EngBltCopyBand(&g_BltJob, (LONGLONG)y0, (LONGLONG)y1);
+        KeSetEvent(&g_BltDone[idx], IO_VIDEO_INCREMENT, FALSE);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static VOID Blt(const A740_CMD *C)
@@ -228,14 +221,15 @@ static VOID Blt(const A740_CMD *C)
     LONGLONG dy = (LONGLONG)C->SrcRect.top - (LONGLONG)C->DstRect.top;
     BOOLEAN swapRb;
     BOOLEAN forceOpaque;
+    BOOLEAN sameAlloc;
 
     if (C->Src == NULL || C->Dst == NULL) {
         return;
     }
     if (C->Src->Bo != NULL) {
         ULONG waitFence = MsmBoMaxInFlightFence(C->Src->Bo);
-        if (waitFence != 0u) {
-            (void)HwWaitFenceEx(waitFence, 2000u, FALSE);
+        if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
+            (void)HwWaitFenceEx(waitFence, 250u, FALSE);
         }
     }
     s = View(C->Src, C->SrcSeg, C->SrcAddr, &ms);
@@ -249,6 +243,8 @@ static VOID Blt(const A740_CMD *C)
                        (IsBgra32Format(C->Src->Desc.format) && IsRgba32Format(C->Dst->Desc.format)));
     forceOpaque = (BOOLEAN)(C->Dst->Desc.format == D3DDDIFMT_X8R8G8B8 ||
                             C->Dst->Desc.format == D3DDDIFMT_X8B8G8R8);
+    sameAlloc = (BOOLEAN)(C->Src == C->Dst ||
+                          (C->Src->Bo != NULL && C->Src->Bo == C->Dst->Bo));
     {
         LONG dstMaxW = (LONG)C->Dst->Desc.width;
         LONG dstMaxH = (LONG)C->Dst->Desc.height;
@@ -266,7 +262,7 @@ static VOID Blt(const A740_CMD *C)
         for (i = 0; i < n; i++) {
             const RECT *rr = C->NumRects ? &C->Rects[i] : &C->DstRect;
             LONGLONG left = rr->left, top = rr->top, right = rr->right, bottom = rr->bottom;
-            LONGLONG w;
+            LONGLONG w, h;
 
             if (left < 0) left = 0;
             if (top < 0) top = 0;
@@ -277,16 +273,65 @@ static VOID Blt(const A740_CMD *C)
             if (right + dx > srcMaxW) right = srcMaxW - dx;
             if (bottom + dy > srcMaxH) bottom = srcMaxH - dy;
             w = right - left;
-            if (w <= 0 || bottom <= top) {
+            h = bottom - top;
+            if (w <= 0 || h <= 0) {
                 continue;
             }
-            for (LONGLONG y = top; y < bottom; y++) {
-                PUCHAR dstRow = d + (SIZE_T)y * C->Dst->Desc.pitch + (SIZE_T)left * 4u;
-                const UCHAR *srcRow = s + (SIZE_T)(y + dy) * C->Src->Desc.pitch + (SIZE_T)(left + dx) * 4u;
-                if (swapRb || forceOpaque) {
-                    BltRowSwizzle64((PULONG)dstRow, (const ULONG *)srcRow, w, swapRb, forceOpaque);
-                } else {
-                    RtlCopyMemory(dstRow, srcRow, (SIZE_T)w * 4u);
+            if (sameAlloc && dx == 0 && dy == 0 && !swapRb && !forceOpaque) {
+                continue;
+            }
+            if (!sameAlloc && g_BltWorkerCount > 0u &&
+                h >= A740_BLT_PARALLEL_MIN_ROWS &&
+                w * h >= A740_BLT_PARALLEL_MIN_PIXELS) {
+                PVOID doneObjs[ENG_BLT_HELPERS];
+                ULONG k;
+                int64_t y0 = 0, y1 = 0;
+
+                g_BltJob.DstBase = d;
+                g_BltJob.SrcBase = s;
+                g_BltJob.DstPitch = C->Dst->Desc.pitch;
+                g_BltJob.SrcPitch = C->Src->Desc.pitch;
+                g_BltJob.TotalBands = g_BltWorkerCount + 1u;
+                g_BltJob.Left = left;
+                g_BltJob.Dx = dx;
+                g_BltJob.Dy = dy;
+                g_BltJob.Width = w;
+                g_BltJob.Top = top;
+                g_BltJob.Bottom = bottom;
+                g_BltJob.SwapRb = swapRb;
+                g_BltJob.ForceOpaque = forceOpaque;
+                KeMemoryBarrier();
+                for (k = 0u; k < g_BltWorkerCount; k++) {
+                    doneObjs[k] = &g_BltDone[k];
+                    KeResetEvent(&g_BltDone[k]);
+                    KeSetEvent(&g_BltKick[k], IO_VIDEO_INCREMENT, FALSE);
+                }
+                a740_blt_band_range(top, bottom, 0u, g_BltWorkerCount + 1u, &y0, &y1);
+                EngBltCopyBand(&g_BltJob, (LONGLONG)y0, (LONGLONG)y1);
+                (void)KeWaitForMultipleObjects(g_BltWorkerCount, doneObjs, WaitAll,
+                                               Executive, KernelMode, FALSE, NULL, NULL);
+            } else if (sameAlloc && dy < 0) {
+                for (LONGLONG y = bottom - 1; y >= top; y--) {
+                    PUCHAR dstRow = d + (SIZE_T)y * C->Dst->Desc.pitch + (SIZE_T)left * 4u;
+                    const UCHAR *srcRow = s + (SIZE_T)(y + dy) * C->Src->Desc.pitch + (SIZE_T)(left + dx) * 4u;
+                    a740_blt_row_fast((uint32_t *)dstRow, (const uint32_t *)srcRow,
+                                      w, swapRb ? 1 : 0, forceOpaque ? 1 : 0);
+                }
+            } else if (sameAlloc && dy == 0 && dx < 0) {
+                const ULONG or32 = forceOpaque ? 0xFF000000u : 0u;
+                for (LONGLONG y = top; y < bottom; y++) {
+                    PULONG dstRow = (PULONG)(d + (SIZE_T)y * C->Dst->Desc.pitch + (SIZE_T)left * 4u);
+                    const ULONG *srcRow = (const ULONG *)(s + (SIZE_T)y * C->Src->Desc.pitch + (SIZE_T)(left + dx) * 4u);
+                    for (LONGLONG x = w - 1; x >= 0; x--) {
+                        dstRow[x] = a740_blt_swizzle_px(srcRow[x], swapRb ? 1 : 0, or32);
+                    }
+                }
+            } else {
+                for (LONGLONG y = top; y < bottom; y++) {
+                    PUCHAR dstRow = d + (SIZE_T)y * C->Dst->Desc.pitch + (SIZE_T)left * 4u;
+                    const UCHAR *srcRow = s + (SIZE_T)(y + dy) * C->Src->Desc.pitch + (SIZE_T)(left + dx) * 4u;
+                    a740_blt_row_fast((uint32_t *)dstRow, (const uint32_t *)srcRow,
+                                      w, swapRb ? 1 : 0, forceOpaque ? 1 : 0);
                 }
             }
         }
@@ -383,6 +428,9 @@ static VOID EngThread(PVOID Ctx)
 
     UNREFERENCED_PARAMETER(Ctx);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) >= 8u) {
+        KeSetSystemAffinityThreadEx((KAFFINITY)0xF8u); /* SM8550 Gold (A715/A710) + Prime (X3) */
+    }
     for (;;) {
         st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
         for (;;) {
@@ -561,8 +609,39 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
     g_PerfLastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     RtlZeroMemory(g_PreemptSlots, sizeof(g_PreemptSlots));
     RtlZeroMemory(g_RenderSlots, sizeof(g_RenderSlots));
+    KeInitializeEvent(&g_BltStop, NotificationEvent, FALSE);
+    g_BltWorkerCount = 0u;
+    for (ULONG k = 0u; k < ENG_BLT_HELPERS; k++) {
+        HANDLE wth = NULL;
+        PKTHREAD wobj = NULL;
+        g_BltWorkers[k] = NULL;
+        KeInitializeEvent(&g_BltKick[k], SynchronizationEvent, FALSE);
+        KeInitializeEvent(&g_BltDone[k], SynchronizationEvent, FALSE);
+        if (!NT_SUCCESS(PsCreateSystemThread(&wth, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                             EngBltWorkerThread, (PVOID)(ULONG_PTR)k))) {
+            break;
+        }
+        if (NT_SUCCESS(ObReferenceObjectByHandle(wth, SYNCHRONIZE, *PsThreadType, KernelMode,
+                                                 (PVOID *)&wobj, NULL))) {
+            g_BltWorkers[k] = wobj;
+            g_BltWorkerCount = k + 1u;
+        }
+        ZwClose(wth);
+        if (g_BltWorkers[k] == NULL) {
+            break;
+        }
+    }
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, EngThread, NULL);
     if (!NT_SUCCESS(st)) {
+        KeSetEvent(&g_BltStop, IO_NO_INCREMENT, FALSE);
+        for (ULONG k = 0u; k < g_BltWorkerCount; k++) {
+            if (g_BltWorkers[k] != NULL) {
+                KeWaitForSingleObject(g_BltWorkers[k], Executive, KernelMode, FALSE, NULL);
+                ObDereferenceObject(g_BltWorkers[k]);
+                g_BltWorkers[k] = NULL;
+            }
+        }
+        g_BltWorkerCount = 0u;
         if (g_PerfTimer != NULL) {
             ExDeleteTimer(g_PerfTimer, TRUE, TRUE, NULL);
             g_PerfTimer = NULL;
@@ -588,6 +667,16 @@ VOID EngStop(VOID)
     KeWaitForSingleObject(g_Thread, Executive, KernelMode, FALSE, NULL);
     ObDereferenceObject(g_Thread);
     g_Thread = NULL;
+    /* EngThread has exited so no further Blt jobs can be dispatched; now stop Blt helpers cleanly. */
+    KeSetEvent(&g_BltStop, IO_NO_INCREMENT, FALSE);
+    for (ULONG k = 0u; k < g_BltWorkerCount; k++) {
+        if (g_BltWorkers[k] != NULL) {
+            KeWaitForSingleObject(g_BltWorkers[k], Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(g_BltWorkers[k]);
+            g_BltWorkers[k] = NULL;
+        }
+    }
+    g_BltWorkerCount = 0u;
     if (g_PerfTimer != NULL) {
         ExDeleteTimer(g_PerfTimer, TRUE, TRUE, NULL);
         g_PerfTimer = NULL;

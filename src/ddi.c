@@ -1460,6 +1460,17 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
         if (c->Op == A740_CMD_BLT && c->Src == NULL) {
             c->Op = A740_CMD_NOP;
         }
+        /* Legacy BitBlt swapchains (Composed: Copy with GPU GDI, e.g. Flutter/ANGLE/FlClash):
+         * Wait for the source BO's in-flight producer GPU fence on the calling app's own thread
+         * at PASSIVE_LEVEL before dxgkrnl submits A740_CMD_BLT onto Node 0, so a slow client
+         * GPU frame never blocks EngThread (DWM Node 0 / Paging Node 1 / 3D-VA Node 2). */
+        if (c->Op == A740_CMD_BLT && c->Src->Bo != NULL &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            ULONG waitFence = MsmBoMaxInFlightFence(c->Src->Bo);
+            if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
+                (void)HwWaitFenceEx(waitFence, 250u, FALSE);
+            }
+        }
     }
     if (c->Op != A740_CMD_NOP && A->pPatchLocationListOut != NULL && A->PatchLocationListOutSize >= 2u &&
         (ctx == NULL || !ctx->VirtualAddressing)) {
